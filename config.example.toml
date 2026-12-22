@@ -1,0 +1,37 @@
+# Copy to config.toml and adjust as needed.
+# Secrets (API keys) can also be set via environment variables (LMP_LLM_API_KEY / OPENAI_API_KEY).
+
+[parakeet]
+# Local Parakeet (OpenAI-compatible transcription endpoint)
+url = "http://localhost:5092/v1/audio/transcriptions"
+model = "parakeet"
+# Request timeout per transcription request (seconds). Full episodes are chunked automatically.
+timeout = 600
+
+[llm]
+# provider: "llamacpp" (local llama.cpp server), "ollama" (local),
+#           "openai" (remote OpenAI-compatible), or "none"
+provider = "llamacpp"
+
+# Model name to use for summarization:
+# - llamacpp: the server's model name/alias (set with `llama serve -a NAME`, or the GGUF filename)
+# - ollama:   e.g. "llama3.2"
+# - openai:   e.g. "gpt-4o-mini"
+model = "ggml-org/gemma-3-4b-it-GGUF:Q4_K_M"
+
+# Base URL for the provider:
+# - llamacpp:      http://localhost:9931/v1   (llama.cpp default port)
+# - ollama:        http://localhost:11434
+# - openai:        https://api.openai.com/v1
+# - other compat.: e.g. http://localhost:8000/v1
+base_url = "http://localhost:9931/v1"
+
+# API key (only needed for remote providers; leave blank for local llama.cpp / Ollama).
+api_key = ""
+
+# Request timeout in seconds (local CPU inference can be slow on long transcripts)
+timeout = 600
+
+[output]
+# Directory where transcripts are written (relative to this config file or absolute)
+dir = "transcripts"
