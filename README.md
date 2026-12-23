@@ -42,15 +42,21 @@ Environment overrides: `LMP_LLM_PROVIDER`, `LMP_LLM_MODEL`, `LMP_LLM_BASE_URL`,
 ```sh
 python3 lmp.py 95                       # full episode
 python3 lmp.py 100                      # 3-digit episode number -> LMP100.mp3
+python3 lmp.py 88-90                    # range
+python3 lmp.py 88,90,92-95              # list + ranges (deduped, in order)
 python3 lmp.py 95 --limit-seconds 120   # quick test: first 2 minutes
 python3 lmp.py 95 --no-summary          # transcript only
 python3 lmp.py 95 --keep-audio          # keep intermediate WAV
-python3 lmp.py 95 --force               # re-download and re-transcribe
+python3 lmp.py 95 --force               # re-download/reprocess existing output
 python3 lmp.py 95 --chunk-minutes 5     # smaller chunks if Parakeet is unstable
 python3 lmp.py 95 --skip-preflight      # bypass environment checks
 ```
 
 Before processing, the tool runs preflight checks (ffmpeg/ffprobe, Parakeet reachable, LLM reachable) and prints actionable errors. Long episodes are transcribed in chunks (default 10 minutes) to avoid Parakeet crashes/timeouts on large uploads; chunk progress and time estimates are printed, and processing time is recorded in the generated Markdown header.
+
+For batch runs, existing output files are skipped (so you can rerun the same range to resume). Press `Ctrl+C` to pause gracefully: partial temp WAV/chunk files are cleaned up, completed downloads/transcripts are kept, and the next rerun continues where it left off.
+
+If summarization is enabled but the LLM is unreachable (or becomes unreachable mid-run), the tool stops before writing a broken `Summary generation failed` document and tells you to fix the LLM or rerun with `--no-summary`; rerunning resumes safely.
 
 Audio URL is constructed directly as `https://audio.linuxmatters.net/LMP{n}.mp3`
 (zero-padded to at least 2 digits). A direct audio URL can also be passed as the argument.

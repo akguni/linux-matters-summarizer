@@ -90,7 +90,7 @@ def check_llm(cfg: Config) -> CheckResult:
         False,
         f"LLM provider '{provider}' not reachable at {cfg.llm.base_url}. "
         f"Start the server (e.g. `llama service start --port 9931`) or set [llm].provider = \"none\" / use --no-summary.",
-        fatal=False,  # transcript can still be produced
+        fatal=True,  # fail before expensive work / avoid writing broken summaries
     )
 
 

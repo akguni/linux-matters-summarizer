@@ -40,14 +40,14 @@ class DoctorTests(unittest.TestCase):
         self.assertTrue(r.ok)
         self.assertIn("disabled", r.message)
 
-    def test_llm_unreachable_not_fatal(self):
+    def test_llm_unreachable_is_fatal_when_enabled(self):
         cfg = Config()
         cfg.llm.provider = "openai"
         import requests
         with mock.patch("lm_matters.doctor.requests.get", side_effect=requests.exceptions.ConnectionError("refused")):
             r = check_llm(cfg)
         self.assertFalse(r.ok)
-        self.assertFalse(r.fatal)
+        self.assertTrue(r.fatal)
         self.assertIn("--no-summary", r.message)
 
     def test_has_fatal(self):
