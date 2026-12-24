@@ -52,7 +52,7 @@ python3 lmp.py 95 --chunk-minutes 5     # smaller chunks if Parakeet is unstable
 python3 lmp.py 95 --skip-preflight      # bypass environment checks
 ```
 
-Before processing, the tool runs preflight checks (ffmpeg/ffprobe, Parakeet reachable, LLM reachable) and prints actionable errors. Long episodes are transcribed in chunks (default 10 minutes) to avoid Parakeet crashes/timeouts on large uploads; chunk progress and time estimates are printed, and processing time is recorded in the generated Markdown header.
+Before processing, the tool runs preflight checks (ffmpeg/ffprobe, Parakeet reachable, LLM reachable) and prints actionable errors. Long episodes are transcribed in chunks (default 10 minutes) to avoid Parakeet crashes/timeouts on large uploads; chunk progress and time estimates are printed, and processing time is recorded in the generated Markdown header. Chunks are spread evenly to avoid a very short trailing chunk, transient Parakeet errors and empty responses are retried, and a chunk with no detected speech (e.g. outro music) is skipped with a warning so the rest of the episode is not lost. If every chunk comes back empty, the tool stops with an actionable error.
 
 For batch runs, existing output files are skipped (so you can rerun the same range to resume). Press `Ctrl+C` to pause gracefully: partial temp WAV/chunk files are cleaned up, completed downloads/transcripts are kept, and the next rerun continues where it left off.
 

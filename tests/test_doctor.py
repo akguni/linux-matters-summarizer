@@ -2,7 +2,7 @@ import unittest
 from unittest import mock
 
 from lm_matters.config import Config
-from lm_matters.doctor import check_ffmpeg, check_llm, check_parakeet, has_fatal
+from lm_matters.doctor import CheckResult, check_ffmpeg, check_llm, check_parakeet, has_fatal
 
 
 class FakeResp:
@@ -57,9 +57,14 @@ class DoctorTests(unittest.TestCase):
             bad = check_parakeet(cfg)
         cfg2 = Config(); cfg2.llm.provider = "openai"
         with mock.patch("lm_matters.doctor.requests.get", side_effect=requests.exceptions.ConnectionError("refused")):
-            warn = check_llm(cfg2)
+            llm_bad = check_llm(cfg2)
+        # check_llm is intentionally fatal when enabled; use an explicit warning to test the non-fatal path.
+        warn = CheckResult("optional", False, "optional check failed", fatal=False)
         self.assertTrue(has_fatal([bad]))
+        self.assertTrue(has_fatal([llm_bad]))
+        self.assertTrue(has_fatal([warn, bad]))
         self.assertFalse(has_fatal([warn]))
+        self.assertFalse(has_fatal([]))
 
 
 if __name__ == "__main__":

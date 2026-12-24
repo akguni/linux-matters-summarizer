@@ -11,6 +11,7 @@ import requests
 from lm_matters.config import ParakeetConfig
 from lm_matters.transcribe import (
     TranscriptionError,
+    _effective_chunk_seconds,
     _extract_text,
     estimate_transcription_seconds,
     split_wav,
@@ -39,8 +40,15 @@ class TranscribeTests(unittest.TestCase):
     def test_extract_text_variants(self):
         self.assertEqual(_extract_text({"text": " hello "}), "hello")
         self.assertEqual(_extract_text({"segments": [{"text": "a"}, {"text": "b"}]}), "a b")
+        # Valid response with no speech detected (e.g. outro music / silence)
+        self.assertEqual(_extract_text({"text": ""}), "")
+        self.assertEqual(_extract_text({"text": "   "}), "")
+        self.assertEqual(_extract_text({"text": None}), "")
+        self.assertEqual(_extract_text({"segments": []}), "")
         with self.assertRaises(TranscriptionError):
             _extract_text({"nope": 1})
+        with self.assertRaises(TranscriptionError):
+            _extract_text({"text": 123})
 
     def test_transcribe_file_success(self):
         with tempfile.TemporaryDirectory() as td:
@@ -151,6 +159,132 @@ class TranscribeTests(unittest.TestCase):
         self.assertEqual(text, "ok")
         self.assertEqual(info["chunks"], 1)
         msplit.assert_not_called()
+
+    def test_transcribe_file_empty_response_is_not_a_shape_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            wav = Path(td) / "a.wav"
+            wav.write_bytes(b"RIFFfake")
+            with mock.patch("lm_matters.transcribe.requests.post", return_value=FakeResponse(200, {"text": ""})):
+                self.assertEqual(transcribe_file(wav, _cfg()), "")
+
+    def test_effective_chunk_seconds_avoids_tiny_tail(self):
+        self.assertEqual(_effective_chunk_seconds(1821.37, 600), 456)  # 4 x ~456s, no 21s tail
+        self.assertEqual(_effective_chunk_seconds(1500.0, 600), 600)   # 600/600/300 is fine
+        self.assertEqual(_effective_chunk_seconds(60.0, 600), 600)     # single short file
+        self.assertEqual(_effective_chunk_seconds(None, 600), 600)
+
+    def test_transcribe_file_chunked_uses_even_chunks_for_tiny_tail(self):
+        with tempfile.TemporaryDirectory() as td:
+            wav = Path(td) / "ep.wav"
+            wav.write_bytes(b"x" * 1024)
+            chunk = Path(td) / ".ep.chunks" / "ep.chunk-000.wav"
+            def fake_split(src, *, chunk_seconds, out_dir):
+                out_dir.mkdir(parents=True, exist_ok=True)
+                chunk.write_bytes(b"a")
+                self.assertEqual(chunk_seconds, 456)
+                return [chunk]
+            with mock.patch("lm_matters.transcribe.get_duration_seconds", return_value=1821.37):
+                with mock.patch("lm_matters.transcribe.split_wav", side_effect=fake_split):
+                    with mock.patch("lm_matters.transcribe._post_transcription", return_value={"text": "ok"}):
+                        text, info = transcribe_file_chunked(wav, _cfg(), timeout=5, chunk_seconds=600)
+        self.assertEqual(text, "ok")
+        self.assertEqual(info["chunk_seconds"], 456)
+
+    def test_transcribe_chunked_retries_empty_then_succeeds(self):
+        with tempfile.TemporaryDirectory() as td:
+            wav = Path(td) / "ep.wav"
+            wav.write_bytes(b"x" * 100)
+            responses = [{"text": ""}, {"text": "recovered"}]
+            with mock.patch("lm_matters.transcribe.get_duration_seconds", return_value=60.0):
+                with mock.patch("lm_matters.transcribe._post_transcription", side_effect=responses) as mpost:
+                    with mock.patch("lm_matters.transcribe.time.sleep"):
+                        text, info = transcribe_file_chunked(wav, _cfg(), timeout=5, chunk_seconds=600)
+        self.assertEqual(text, "recovered")
+        self.assertEqual(mpost.call_count, 2)
+        self.assertEqual(info["empty_chunks"], 0)
+
+    def test_transcribe_chunked_skips_empty_chunk_and_keeps_rest(self):
+        # Regression for LMP61: last 21s chunk returned {"text": ""} and aborted everything.
+        with tempfile.TemporaryDirectory() as td:
+            wav = Path(td) / "ep.wav"
+            wav.write_bytes(b"x" * 1024)
+            chunks = [Path(td) / ".ep.chunks" / f"ep.chunk-{i:03d}.wav" for i in range(3)]
+            def fake_split(src, *, chunk_seconds, out_dir):
+                out_dir.mkdir(parents=True, exist_ok=True)
+                for c in chunks:
+                    c.write_bytes(b"a")
+                return chunks
+            def fake_post(chunk, cfg, timeout):
+                if chunk.name.endswith("001.wav"):
+                    return {"text": ""}
+                return {"text": f"text-{chunk.name}"}
+            messages = []
+            with mock.patch("lm_matters.transcribe.get_duration_seconds", return_value=1800.0):
+                with mock.patch("lm_matters.transcribe.split_wav", side_effect=fake_split):
+                    with mock.patch("lm_matters.transcribe._post_transcription", side_effect=fake_post) as mpost:
+                        with mock.patch("lm_matters.transcribe.time.sleep"):
+                            text, info = transcribe_file_chunked(
+                                wav, _cfg(), timeout=5, chunk_seconds=600, progress=messages.append
+                            )
+        self.assertEqual(text, "text-ep.chunk-000.wav\ntext-ep.chunk-002.wav")
+        self.assertEqual(info["empty_chunks"], 1)
+        self.assertEqual(mpost.call_count, 5)  # 1 + 3 (empty chunk retries) + 1
+        self.assertTrue(any("WARNING" in m and "empty transcript" in m for m in messages))
+
+    def test_transcribe_chunked_all_empty_raises_actionable(self):
+        with tempfile.TemporaryDirectory() as td:
+            wav = Path(td) / "ep.wav"
+            wav.write_bytes(b"x" * 100)
+            with mock.patch("lm_matters.transcribe.get_duration_seconds", return_value=60.0):
+                with mock.patch("lm_matters.transcribe._post_transcription", return_value={"text": ""}):
+                    with mock.patch("lm_matters.transcribe.time.sleep"):
+                        with self.assertRaises(TranscriptionError) as ctx:
+                            transcribe_file_chunked(wav, _cfg(), timeout=5, chunk_seconds=600)
+        msg = str(ctx.exception)
+        self.assertIn("empty transcripts", msg)
+        self.assertIn("/health", msg)
+        self.assertIn("--chunk-minutes", msg)
+
+    def test_transcribe_chunked_retries_transient_http_503(self):
+        with tempfile.TemporaryDirectory() as td:
+            wav = Path(td) / "ep.wav"
+            wav.write_bytes(b"x" * 100)
+            responses = [FakeResponse(503, text="unavailable"), FakeResponse(200, {"text": "ok"})]
+            with mock.patch("lm_matters.transcribe.get_duration_seconds", return_value=60.0):
+                with mock.patch("lm_matters.transcribe.requests.post", side_effect=responses) as mpost:
+                    with mock.patch("lm_matters.transcribe.time.sleep"):
+                        text, _ = transcribe_file_chunked(wav, _cfg(), timeout=5, chunk_seconds=600)
+        self.assertEqual(text, "ok")
+        self.assertEqual(mpost.call_count, 2)
+
+    def test_transcribe_chunked_does_not_retry_permanent_http_404(self):
+        with tempfile.TemporaryDirectory() as td:
+            wav = Path(td) / "ep.wav"
+            wav.write_bytes(b"x" * 100)
+            resp = FakeResponse(404, {"error": "nope"}, text='{"error":"nope"}')
+            with mock.patch("lm_matters.transcribe.get_duration_seconds", return_value=60.0):
+                with mock.patch("lm_matters.transcribe.requests.post", return_value=resp) as mpost:
+                    with self.assertRaises(TranscriptionError) as ctx:
+                        transcribe_file_chunked(wav, _cfg(), timeout=5, chunk_seconds=600)
+        self.assertIn("HTTP 404", str(ctx.exception))
+        self.assertEqual(mpost.call_count, 1)
+
+    def test_split_wav_removes_stale_chunks(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "ep.wav"
+            src.write_bytes(b"fake")
+            out_dir = Path(td) / "chunks"
+            out_dir.mkdir()
+            stale = out_dir / "ep.chunk-009.wav"
+            stale.write_bytes(b"old")
+            def fake_run(cmd, check):
+                (out_dir / "ep.chunk-000.wav").write_bytes(b"new")
+                return mock.Mock(returncode=0)
+            with mock.patch("lm_matters.transcribe.ensure_ffmpeg", return_value="/usr/bin/ffmpeg"):
+                with mock.patch("lm_matters.transcribe.subprocess.run", side_effect=fake_run):
+                    chunks = split_wav(src, chunk_seconds=600, out_dir=out_dir)
+        self.assertEqual([c.name for c in chunks], ["ep.chunk-000.wav"])
+        self.assertFalse(stale.exists())
 
 
 if __name__ == "__main__":

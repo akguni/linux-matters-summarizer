@@ -16,6 +16,10 @@ class TranscriptionError(RuntimeError):
     """Actionable transcription failure."""
 
 
+class TransientTranscriptionError(TranscriptionError):
+    """Retryable Parakeet failure (connection hiccup, timeout, 5xx)."""
+
+
 def ensure_ffmpeg() -> str:
     path = shutil.which("ffmpeg")
     if not path:
@@ -83,18 +87,25 @@ def to_wav(src: Path, wav: Path, *, limit_seconds: int | None = None) -> Path:
 
 
 def _extract_text(data: object) -> str:
+    """Extract transcript text; a valid response with no speech returns ""."""
     if not isinstance(data, dict):
         raise TranscriptionError(f"Unexpected transcription response type: {type(data).__name__}")
     for key in ("text", "transcript", "transcription"):
-        val = data.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+        if key in data:
+            val = data[key]
+            if val is None:
+                return ""
+            if isinstance(val, str):
+                return val.strip()
+            raise TranscriptionError(f"Unexpected transcription response shape: {json.dumps(data)[:500]}")
     segments = data.get("segments")
     if isinstance(segments, list):
-        parts = [s.get("text", "").strip() for s in segments if isinstance(s, dict)]
-        joined = " ".join(p for p in parts if p).strip()
-        if joined:
-            return joined
+        parts = [
+            s["text"].strip()
+            for s in segments
+            if isinstance(s, dict) and isinstance(s.get("text"), str)
+        ]
+        return " ".join(p for p in parts if p).strip()
     raise TranscriptionError(f"Unexpected transcription response shape: {json.dumps(data)[:500]}")
 
 
@@ -111,7 +122,7 @@ def _post_transcription(wav: Path, cfg: ParakeetConfig, timeout: int) -> dict:
         msg = str(e)
         # RemoteDisconnected / server closed connection mid-request is the common "parakeet crashed" case.
         if "Remote end closed connection" in msg or "Connection aborted" in msg:
-            raise TranscriptionError(
+            raise TransientTranscriptionError(
                 f"Parakeet closed the connection while transcribing {wav.name} "
                 f"({wav.stat().st_size / 1024 / 1024:.1f} MB). "
                 "This usually means the Parakeet server crashed or ran out of memory on a large/long file. "
@@ -119,19 +130,19 @@ def _post_transcription(wav: Path, cfg: ParakeetConfig, timeout: int) -> dict:
                 "Workarounds: rerun with a smaller chunk via --limit-seconds for testing, or process a shorter episode; "
                 "if it keeps happening, increase container memory or use chunked transcription."
             ) from e
-        raise TranscriptionError(
+        raise TransientTranscriptionError(
             f"Could not connect to Parakeet at {cfg.url}. "
             "Is the container running? Check `docker ps` and start it with `docker start parakeet` "
             "(or run the parakeet container). Also verify [parakeet].url in config.toml."
         ) from e
     except requests.exceptions.Timeout as e:
-        raise TranscriptionError(
+        raise TransientTranscriptionError(
             f"Transcription request to {cfg.url} timed out after {timeout}s for {wav.name}. "
             "The file may be too long for the current timeout. Increase the timeout, "
             "or use chunked transcription / --limit-seconds."
         ) from e
     except requests.exceptions.RequestException as e:
-        raise TranscriptionError(f"Transcription request to {cfg.url} failed: {e}") from e
+        raise TransientTranscriptionError(f"Transcription request to {cfg.url} failed: {e}") from e
 
     if r.status_code >= 400:
         detail = r.text[:500].strip()
@@ -140,7 +151,8 @@ def _post_transcription(wav: Path, cfg: ParakeetConfig, timeout: int) -> dict:
             hint = " Check [parakeet].url in config.toml (expected an OpenAI-compatible /v1/audio/transcriptions endpoint)."
         elif r.status_code in (502, 503):
             hint = " Parakeet may be starting up or unhealthy; check `docker logs parakeet`."
-        raise TranscriptionError(
+        err_cls = TransientTranscriptionError if r.status_code in (408, 429, 500, 502, 503, 504) else TranscriptionError
+        raise err_cls(
             f"Parakeet returned HTTP {r.status_code} for {wav.name}: {detail}.{hint}"
         )
     try:
@@ -160,11 +172,75 @@ def transcribe_file(wav: Path, cfg: ParakeetConfig, timeout: int = 600) -> str:
     return _extract_text(data)
 
 
+def _transcribe_chunk_with_retry(
+    wav: Path,
+    cfg: ParakeetConfig,
+    timeout: int,
+    *,
+    max_attempts: int = 3,
+    backoff: float = 1.0,
+    progress=None,
+) -> str:
+    """POST a chunk, retrying transient service errors and empty responses.
+
+    A valid empty transcript (e.g. silence or outro music with no speech) is not
+    a crash: after ``max_attempts`` it returns "" so the caller can skip this
+    chunk instead of discarding all the other chunks already transcribed.
+    """
+    for attempt in range(1, max_attempts + 1):
+        try:
+            text = _extract_text(_post_transcription(wav, cfg, timeout))
+        except TransientTranscriptionError:
+            if attempt < max_attempts:
+                if progress:
+                    progress(f"      {wav.name}: transient Parakeet error, retrying ({attempt}/{max_attempts})...")
+                time.sleep(backoff * attempt)
+                continue
+            raise
+        if text:
+            return text
+        if attempt < max_attempts:
+            if progress:
+                progress(f"      {wav.name}: empty transcript (attempt {attempt}/{max_attempts}), retrying...")
+            time.sleep(backoff * attempt)
+        elif progress:
+            progress(f"      WARNING: {wav.name} returned an empty transcript (no speech detected?); skipping chunk.")
+    return ""
+
+
+def _effective_chunk_seconds(duration: float | None, chunk_seconds: int) -> int:
+    """Avoid a tiny trailing chunk by spreading duration evenly when needed.
+
+    ffmpeg's segment muxer cuts fixed-size chunks; a 30m21s episode with 10-minute
+    chunks ends with a 21-second chunk that ASR/VAD often returns empty for.
+    """
+    if not duration or duration <= chunk_seconds:
+        return chunk_seconds
+    n_chunks = math.ceil(duration / chunk_seconds)
+    remainder = duration - (n_chunks - 1) * chunk_seconds
+    if remainder < chunk_seconds * 0.25:
+        return math.ceil(duration / n_chunks)
+    return chunk_seconds
+
+
+def _empty_transcript_error(num_chunks: int, cfg: ParakeetConfig, chunk_seconds: int) -> TranscriptionError:
+    health_url = cfg.url.split("/v1/", 1)[0] + "/health"
+    return TranscriptionError(
+        f"Parakeet returned empty transcripts for all {num_chunks} chunk(s) "
+        f"(chunk size {chunk_seconds}s) at {cfg.url}. "
+        "The audio may contain no speech, or the service may be returning blank results. "
+        f"Check `{health_url}` and `docker logs parakeet`, or retry with --chunk-minutes 5."
+    )
+
+
 def split_wav(src: Path, *, chunk_seconds: int, out_dir: Path) -> list[Path]:
     """Split WAV into chunk_seconds segments using ffmpeg. Returns chunk paths."""
     ensure_ffmpeg()
     out_dir.mkdir(parents=True, exist_ok=True)
     pattern = out_dir / f"{src.stem}.chunk-%03d.wav"
+    # Remove stale chunks from a previous/interrupted run so we never mix old audio in.
+    for old in out_dir.glob(f"{src.stem}.chunk-*.wav"):
+        old.unlink(missing_ok=True)
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(src),
@@ -222,19 +298,30 @@ def transcribe_file_chunked(
     # Only chunk if we know it's long, or if file is large (>50MB) as fallback.
     size_mb = wav.stat().st_size / 1024 / 1024
     should_chunk = (duration is not None and duration > chunk_seconds * 1.2) or (duration is None and size_mb > 50)
+    effective_chunk_seconds = _effective_chunk_seconds(duration, chunk_seconds)
 
     started = time.monotonic()
     if not should_chunk:
         if progress:
             progress(f"      transcribing single file ({size_mb:.1f} MB)...")
-        text = transcribe_file(wav, cfg, timeout=timeout)
+        text = _transcribe_chunk_with_retry(wav, cfg, timeout, progress=progress)
         elapsed = time.monotonic() - started
-        return text, {"chunks": 1, "duration_seconds": duration, "elapsed_seconds": elapsed, "chunk_seconds": chunk_seconds}
+        if not text:
+            raise _empty_transcript_error(1, cfg, chunk_seconds)
+        return text, {
+            "chunks": 1,
+            "duration_seconds": duration,
+            "elapsed_seconds": elapsed,
+            "chunk_seconds": chunk_seconds,
+            "empty_chunks": 0,
+        }
 
-    chunks = split_wav(wav, chunk_seconds=chunk_seconds, out_dir=wav.parent / f".{wav.stem}.chunks")
+    chunks = split_wav(wav, chunk_seconds=effective_chunk_seconds, out_dir=wav.parent / f".{wav.stem}.chunks")
     if progress:
-        progress(f"      split into {len(chunks)} chunks (~{int(chunk_seconds/60)} min each), transcribing sequentially...")
+        note = " (evenly spread to avoid a tiny tail)" if effective_chunk_seconds != chunk_seconds else ""
+        progress(f"      split into {len(chunks)} chunks (~{int(effective_chunk_seconds/60)} min each{note}), transcribing sequentially...")
     texts: list[str] = []
+    empty_chunks = 0
     try:
         for i, chunk in enumerate(chunks, 1):
             c_started = time.monotonic()
@@ -242,8 +329,11 @@ def transcribe_file_chunked(
                 c_dur = get_duration_seconds(chunk)
                 dur_note = f", {int(c_dur)}s" if c_dur else ""
                 progress(f"      [chunk {i}/{len(chunks)}] {chunk.name} ({chunk.stat().st_size/1024/1024:.1f} MB{dur_note})...")
-            data = _post_transcription(chunk, cfg, timeout)
-            texts.append(_extract_text(data))
+            text = _transcribe_chunk_with_retry(chunk, cfg, timeout, progress=progress)
+            if text:
+                texts.append(text)
+            else:
+                empty_chunks += 1
             if progress:
                 progress(f"      [chunk {i}/{len(chunks)}] done in {time.monotonic()-c_started:.1f}s")
     finally:
@@ -255,7 +345,13 @@ def transcribe_file_chunked(
             pass
 
     elapsed = time.monotonic() - started
-    text = "\n".join(t for t in texts if t).strip()
+    text = "\n".join(texts).strip()
     if not text:
-        raise TranscriptionError("Parakeet returned empty transcripts for all chunks.")
-    return text, {"chunks": len(chunks), "duration_seconds": duration, "elapsed_seconds": elapsed, "chunk_seconds": chunk_seconds}
+        raise _empty_transcript_error(len(chunks), cfg, effective_chunk_seconds)
+    return text, {
+        "chunks": len(chunks),
+        "duration_seconds": duration,
+        "elapsed_seconds": elapsed,
+        "chunk_seconds": effective_chunk_seconds,
+        "empty_chunks": empty_chunks,
+    }

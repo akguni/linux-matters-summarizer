@@ -50,7 +50,12 @@ def render_document(
     if transcription_info:
         chunks = transcription_info.get("chunks")
         if chunks:
-            header.append(f"- Transcription: {chunks} chunk(s)" + (f" x {int(transcription_info['chunk_seconds']/60)} min" if transcription_info.get('chunk_seconds') else ""))
+            line = f"- Transcription: {chunks} chunk(s)"
+            if transcription_info.get("chunk_seconds"):
+                line += f" x {int(transcription_info['chunk_seconds']/60)} min"
+            if transcription_info.get("empty_chunks"):
+                line += f" ({transcription_info['empty_chunks']} empty chunk(s) skipped)"
+            header.append(line)
     header += [f"- Generated: {now}", ""]
 
     notes_section = ""
